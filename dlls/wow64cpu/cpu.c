@@ -30,14 +30,18 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(wow);
 
+/* The 32-to-64-bit switch uses a far return rather than a far jump: Rosetta 2 on macOS
+ * fails to switch to 64-bit mode on a far jump (ljmp) executed after 32-bit code has
+ * modified the code page it is running from (e.g. when a hooking engine like the Steam
+ * overlay patches code), and then executes the 64-bit target code as 32-bit code. */
 #pragma pack(push,1)
 struct thunk_32to64
 {
-    BYTE  ljmp;   /* jump far, absolute indirect */
-    BYTE  modrm;  /* address=disp32, opcode=5 */
-    DWORD op;
+    BYTE  push_cs;    /* pushl $cs */
+    DWORD cs;
+    BYTE  push_addr;  /* pushl $addr */
     DWORD addr;
-    WORD  cs;
+    BYTE  lret;       /* lret */
 };
 struct thunk_opcodes
 {
@@ -335,17 +339,17 @@ NTSTATUS WINAPI BTCpuProcessInit(void)
     cs32_sel = context_i386.SegCs;
     ss32_sel = context_i386.SegSs;
 
-    thunk->syscall_thunk.ljmp  = 0xff;
-    thunk->syscall_thunk.modrm = 0x2d;
-    thunk->syscall_thunk.op    = PtrToUlong( &thunk->syscall_thunk.addr );
-    thunk->syscall_thunk.addr  = PtrToUlong( syscall_32to64 );
-    thunk->syscall_thunk.cs    = cs64_sel;
+    thunk->syscall_thunk.push_cs   = 0x68;
+    thunk->syscall_thunk.cs        = cs64_sel;
+    thunk->syscall_thunk.push_addr = 0x68;
+    thunk->syscall_thunk.addr      = PtrToUlong( syscall_32to64 );
+    thunk->syscall_thunk.lret      = 0xcb;
 
-    thunk->unix_thunk.ljmp  = 0xff;
-    thunk->unix_thunk.modrm = 0x2d;
-    thunk->unix_thunk.op    = PtrToUlong( &thunk->unix_thunk.addr );
-    thunk->unix_thunk.addr  = PtrToUlong( unix_call_32to64 );
-    thunk->unix_thunk.cs    = cs64_sel;
+    thunk->unix_thunk.push_cs   = 0x68;
+    thunk->unix_thunk.cs        = cs64_sel;
+    thunk->unix_thunk.push_addr = 0x68;
+    thunk->unix_thunk.addr      = PtrToUlong( unix_call_32to64 );
+    thunk->unix_thunk.lret      = 0xcb;
 
     NtProtectVirtualMemory( GetCurrentProcess(), (void **)&thunk, &size, PAGE_EXECUTE_READ, &old_prot );
     return STATUS_SUCCESS;
