@@ -560,6 +560,37 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR 
         app_name = name;
     }
 
+    /* HACK: Steam's CEF browser (steamwebhelper.exe) renders through a GPU/viz
+     * process whose child window belongs to another process; the mac driver
+     * cannot display cross-process child windows, leaving the UI black.
+     * Force the compositor into the browser process. Override the switches
+     * with WINE_STEAMWEBHELPER_ARGS (empty string disables the hack). */
+    {
+        static const WCHAR helper[] = L"steamwebhelper.exe";
+        size_t len = lstrlenW( app_name ), hlen = ARRAY_SIZE(helper) - 1;
+        WCHAR extra[512];
+        DWORD elen = GetEnvironmentVariableW( L"WINE_STEAMWEBHELPER_ARGS", extra, ARRAY_SIZE(extra) );
+
+        if (!elen && GetLastError() == ERROR_ENVVAR_NOT_FOUND) lstrcpyW( extra, L"--in-process-gpu" );
+        else if (elen >= ARRAY_SIZE(extra)) extra[0] = 0;
+
+        if (extra[0] && len >= hlen && !wcsicmp( app_name + len - hlen, helper ) &&
+            (len == hlen || app_name[len - hlen - 1] == '\\' || app_name[len - hlen - 1] == '/') &&
+            !wcsstr( tidy_cmdline, L"--type=" ) && !wcsstr( tidy_cmdline, extra ))
+        {
+            size_t size = lstrlenW( tidy_cmdline ) + lstrlenW( extra ) + 2;
+            WCHAR *new_cmdline = RtlAllocateHeap( GetProcessHeap(), 0, size * sizeof(WCHAR) );
+
+            if (new_cmdline)
+            {
+                swprintf( new_cmdline, size, L"%s %s", tidy_cmdline, extra );
+                if (tidy_cmdline != cmd_line) HeapFree( GetProcessHeap(), 0, tidy_cmdline );
+                tidy_cmdline = new_cmdline;
+                FIXME( "HACK: steamwebhelper command line now %s\n", debugstr_w(tidy_cmdline) );
+            }
+        }
+    }
+
     /* Warn if unsupported features are used */
 
     if (flags & (IDLE_PRIORITY_CLASS | HIGH_PRIORITY_CLASS | REALTIME_PRIORITY_CLASS |
