@@ -1347,11 +1347,94 @@ static BOOL notify_if_changed(EDataFlow flow, ERole role, HKEY key,
     return TRUE;
 }
 
+/* Returns the device that is currently the system (host) default for flow. */
+static BOOL get_system_default(EDataFlow flow, GUID *guid, WCHAR **name)
+{
+    struct get_endpoint_ids_params params;
+    BOOL ret = FALSE;
+
+    params.flow = flow;
+    params.size = 1024;
+    params.endpoints = NULL;
+    do {
+        free(params.endpoints);
+        params.endpoints = malloc(params.size);
+        if (!params.endpoints)
+            return FALSE;
+        __wine_unix_call(drvs.module_unixlib, get_endpoint_ids, &params);
+    } while (params.result == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+
+    if (SUCCEEDED(params.result) && params.default_idx < params.num)
+    {
+        const struct endpoint *ep = &params.endpoints[params.default_idx];
+        get_device_guid(flow, (char *)params.endpoints + ep->device, guid);
+        *name = wcsdup((WCHAR *)((char *)params.endpoints + ep->name));
+        ret = *name != NULL;
+    }
+
+    free(params.endpoints);
+    return ret;
+}
+
+/* The host may change its default device at any time (e.g. when a Bluetooth headset
+ * connects on macOS). Pick that up and tell registered clients, so that applications
+ * following the default device (like OpenAL Soft) switch over, as on Windows. */
+static void check_system_default(EDataFlow flow, GUID *last, BOOL notify_console, BOOL notify_comms)
+{
+    MMDevice *dev, *found = NULL;
+    WCHAR *name, *id;
+    GUID guid;
+
+    if (!get_system_default(flow, &guid, &name))
+        return;
+
+    if (IsEqualGUID(&guid, last))
+    {
+        free(name);
+        return;
+    }
+    *last = guid;
+
+    LIST_FOR_EACH_ENTRY(dev, &device_list, MMDevice, entry)
+    {
+        if (dev->flow == flow && IsEqualGUID(&dev->devguid, &guid))
+        {
+            found = dev;
+            break;
+        }
+    }
+    if (!found && (found = MMDevice_Create(name, &guid, flow, DEVICE_STATE_ACTIVE, FALSE)))
+        set_format(found);
+    free(name);
+    if (!found)
+        return;
+
+    TRACE("system default %s device is now %s\n", flow == eRender ? "render" : "capture",
+          debugstr_w(found->drv_id));
+
+    if (flow == eRender)
+        MMDevice_def_play = found;
+    else
+        MMDevice_def_rec = found;
+
+    if (!notify_console && !notify_comms)
+        return;
+    if (FAILED(IMMDevice_GetId(&found->IMMDevice_iface, &id)))
+        return;
+    if (notify_console)
+        notify_clients(flow, eConsole, id);
+    if (notify_comms)
+        notify_clients(flow, eCommunications, id);
+    CoTaskMemFree(id);
+}
+
 static DWORD WINAPI notif_thread_proc(void *user)
 {
     HKEY key;
     WCHAR reg_key[256];
-    WCHAR out_name[64], vout_name[64], in_name[64], vin_name[64];
+    WCHAR out_name[64], vout_name[64], in_name[64], vin_name[64], *name;
+    GUID last_render, last_capture;
+    HANDLE event;
     DWORD size;
 
     SetThreadDescription(GetCurrentThread(), L"wine_mmdevapi_notification");
@@ -1382,13 +1465,34 @@ static DWORD WINAPI notif_thread_proc(void *user)
     if(RegQueryValueExW(key, L"DefaultVoiceInput", 0, NULL, (BYTE*)vin_name, &size) != ERROR_SUCCESS)
         vin_name[0] = 0;
 
+    if(!(event = CreateEventW(NULL, FALSE, FALSE, NULL))){
+        ERR("CreateEvent failed: %lu\n", GetLastError());
+        RegCloseKey(key);
+        g_notif_thread = NULL;
+        return 1;
+    }
+
+    if(!get_system_default(eRender, &last_render, &name)) last_render = GUID_NULL;
+    else free(name);
+    if(!get_system_default(eCapture, &last_capture, &name)) last_capture = GUID_NULL;
+    else free(name);
+
     while(1){
         if(RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET,
-                    NULL, FALSE) != ERROR_SUCCESS){
+                    event, TRUE) != ERROR_SUCCESS){
             ERR("RegNotifyChangeKeyValue failed: %lu\n", GetLastError());
+            CloseHandle(event);
             RegCloseKey(key);
             g_notif_thread = NULL;
             return 1;
+        }
+
+        /* There is no host notification here, so poll the host default device. */
+        while(WaitForSingleObject(event, 1000) == WAIT_TIMEOUT){
+            EnterCriticalSection(&g_notif_lock);
+            check_system_default(eRender, &last_render, !out_name[0], !vout_name[0]);
+            check_system_default(eCapture, &last_capture, !in_name[0], !vin_name[0]);
+            LeaveCriticalSection(&g_notif_lock);
         }
 
         EnterCriticalSection(&g_notif_lock);
@@ -1405,6 +1509,7 @@ static DWORD WINAPI notif_thread_proc(void *user)
         LeaveCriticalSection(&g_notif_lock);
     }
 
+    CloseHandle(event);
     RegCloseKey(key);
 
     g_notif_thread = NULL;

@@ -42,6 +42,7 @@
 #include <fcntl.h>
 #include <fenv.h>
 #include <unistd.h>
+#include <pthread.h>
 
 #include <CoreAudio/CoreAudio.h>
 #include <AudioToolbox/AudioFormat.h>
@@ -199,8 +200,27 @@ static BOOL device_has_channels(AudioDeviceID device, EDataFlow flow)
     return ret;
 }
 
+/* By default the HAL delivers property change notifications, and updates its cached
+ * property values (like the default device), on the main thread's run loop. Wine's
+ * main thread doesn't service that run loop in the modes the HAL needs, so e.g. the
+ * default device would never change for the lifetime of a GUI process. Tell the HAL
+ * to use its own thread instead. */
+static void init_hal_run_loop(void)
+{
+    AudioObjectPropertyAddress addr = { kAudioHardwarePropertyRunLoop,
+                                        kAudioObjectPropertyScopeGlobal,
+                                        kAudioObjectPropertyElementMain };
+    CFRunLoopRef run_loop = NULL;
+    OSStatus sc;
+
+    sc = AudioObjectSetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, sizeof(run_loop), &run_loop);
+    if (sc != noErr)
+        WARN("Setting the HAL run loop failed: %x\n", (int)sc);
+}
+
 static NTSTATUS unix_get_endpoint_ids(void *args)
 {
+    static pthread_once_t hal_once = PTHREAD_ONCE_INIT;
     struct get_endpoint_ids_params *params = args;
     unsigned int num_devices, i, needed, offset;
     AudioDeviceID *devices, default_id;
@@ -215,6 +235,8 @@ static NTSTATUS unix_get_endpoint_ids(void *args)
     } *info;
     OSStatus sc;
     UniChar *ptr;
+
+    pthread_once(&hal_once, init_hal_run_loop);
 
     params->num = 0;
     params->default_idx = 0;
