@@ -1347,24 +1347,39 @@ static BOOL notify_if_changed(EDataFlow flow, ERole role, HKEY key,
     return TRUE;
 }
 
+/* Fetches the host endpoint list for flow; free params->endpoints afterwards. */
+static BOOL get_system_endpoints(EDataFlow flow, struct get_endpoint_ids_params *params)
+{
+    params->flow = flow;
+    params->size = 1024;
+    params->endpoints = NULL;
+    do {
+        free(params->endpoints);
+        params->endpoints = malloc(params->size);
+        if (!params->endpoints)
+            return FALSE;
+        __wine_unix_call(drvs.module_unixlib, get_endpoint_ids, params);
+    } while (params->result == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+
+    if (FAILED(params->result))
+    {
+        free(params->endpoints);
+        params->endpoints = NULL;
+        return FALSE;
+    }
+    return TRUE;
+}
+
 /* Returns the device that is currently the system (host) default for flow. */
 static BOOL get_system_default(EDataFlow flow, GUID *guid, WCHAR **name)
 {
     struct get_endpoint_ids_params params;
     BOOL ret = FALSE;
 
-    params.flow = flow;
-    params.size = 1024;
-    params.endpoints = NULL;
-    do {
-        free(params.endpoints);
-        params.endpoints = malloc(params.size);
-        if (!params.endpoints)
-            return FALSE;
-        __wine_unix_call(drvs.module_unixlib, get_endpoint_ids, &params);
-    } while (params.result == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+    if (!get_system_endpoints(flow, &params))
+        return FALSE;
 
-    if (SUCCEEDED(params.result) && params.default_idx < params.num)
+    if (params.default_idx < params.num)
     {
         const struct endpoint *ep = &params.endpoints[params.default_idx];
         get_device_guid(flow, (char *)params.endpoints + ep->device, guid);
@@ -1376,23 +1391,117 @@ static BOOL get_system_default(EDataFlow flow, GUID *guid, WCHAR **name)
     return ret;
 }
 
-/* The host may change its default device at any time (e.g. when a Bluetooth headset
- * connects on macOS). Pick that up and tell registered clients, so that applications
- * following the default device (like OpenAL Soft) switch over, as on Windows. */
-static void check_system_default(EDataFlow flow, GUID *last, BOOL notify_console, BOOL notify_comms)
+static void notify_device_state(MMDevice *dev, BOOL added)
 {
-    MMDevice *dev, *found = NULL;
-    WCHAR *name, *id;
+    struct NotificationClientWrapper *wrapper;
+    WCHAR *id;
+
+    if (FAILED(IMMDevice_GetId(&dev->IMMDevice_iface, &id)))
+        return;
+
+    TRACE("%s device %s is now %s\n", dev->flow == eRender ? "render" : "capture",
+          debugstr_w(dev->drv_id), dev->state == DEVICE_STATE_ACTIVE ? "active" : "not present");
+
+    LIST_FOR_EACH_ENTRY(wrapper, &g_notif_clients, struct NotificationClientWrapper, entry)
+    {
+        if (added)
+            IMMNotificationClient_OnDeviceAdded(wrapper->client, id);
+        IMMNotificationClient_OnDeviceStateChanged(wrapper->client, id, dev->state);
+    }
+    CoTaskMemFree(id);
+}
+
+/* Brings the device list in line with the host's devices, so that applications that
+ * track devices (like SDL) learn about a newly connected headset before it becomes the
+ * default, and about devices that went away. */
+static void sync_system_devices(EDataFlow flow, struct get_endpoint_ids_params *params)
+{
+    MMDevice *dev, *next, *found;
+    unsigned int i;
+    BOOL *seen;
     GUID guid;
 
-    if (!get_system_default(flow, &guid, &name))
+    if (!(seen = calloc(params->num ? params->num : 1, sizeof(*seen))))
         return;
 
-    if (IsEqualGUID(&guid, last))
+    LIST_FOR_EACH_ENTRY_SAFE(dev, next, &device_list, MMDevice, entry)
     {
-        free(name);
+        BOOL present = FALSE;
+
+        if (dev->flow != flow)
+            continue;
+        for (i = 0; i < params->num; i++)
+        {
+            get_device_guid(flow, (char *)params->endpoints + params->endpoints[i].device, &guid);
+            if (IsEqualGUID(&dev->devguid, &guid))
+            {
+                present = seen[i] = TRUE;
+                break;
+            }
+        }
+
+        if (present && dev->state != DEVICE_STATE_ACTIVE)
+        {
+            WCHAR *name = wcsdup((WCHAR *)((char *)params->endpoints + params->endpoints[i].name));
+            if (name && (found = MMDevice_Create(name, &dev->devguid, flow, DEVICE_STATE_ACTIVE, FALSE)))
+            {
+                set_format(found);
+                notify_device_state(found, FALSE);
+            }
+            free(name);
+        }
+        else if (!present && dev->state == DEVICE_STATE_ACTIVE)
+        {
+            WCHAR *name = wcsdup(dev->drv_id);
+            GUID devguid = dev->devguid;
+            if (name && (found = MMDevice_Create(name, &devguid, flow, DEVICE_STATE_NOTPRESENT, FALSE)))
+                notify_device_state(found, FALSE);
+            free(name);
+        }
+    }
+
+    for (i = 0; i < params->num; i++)
+    {
+        if (seen[i])
+            continue;
+        get_device_guid(flow, (char *)params->endpoints + params->endpoints[i].device, &guid);
+        found = MMDevice_Create((WCHAR *)((char *)params->endpoints + params->endpoints[i].name),
+                                &guid, flow, DEVICE_STATE_ACTIVE, FALSE);
+        if (found)
+        {
+            set_format(found);
+            notify_device_state(found, TRUE);
+        }
+    }
+
+    free(seen);
+}
+
+/* The host may change its devices and default device at any time (e.g. when a Bluetooth
+ * headset connects on macOS). Pick that up and tell registered clients, so that
+ * applications following the default device (OpenAL Soft, SDL) switch over, as on Windows. */
+static void check_system_default(EDataFlow flow, GUID *last, BOOL notify_console, BOOL notify_comms)
+{
+    struct get_endpoint_ids_params params;
+    MMDevice *dev, *found = NULL;
+    WCHAR *id;
+    GUID guid;
+
+    if (!get_system_endpoints(flow, &params))
+        return;
+
+    sync_system_devices(flow, &params);
+
+    if (params.default_idx >= params.num)
+    {
+        free(params.endpoints);
         return;
     }
+    get_device_guid(flow, (char *)params.endpoints + params.endpoints[params.default_idx].device, &guid);
+    free(params.endpoints);
+
+    if (IsEqualGUID(&guid, last))
+        return;
     *last = guid;
 
     LIST_FOR_EACH_ENTRY(dev, &device_list, MMDevice, entry)
@@ -1403,9 +1512,6 @@ static void check_system_default(EDataFlow flow, GUID *last, BOOL notify_console
             break;
         }
     }
-    if (!found && (found = MMDevice_Create(name, &guid, flow, DEVICE_STATE_ACTIVE, FALSE)))
-        set_format(found);
-    free(name);
     if (!found)
         return;
 
