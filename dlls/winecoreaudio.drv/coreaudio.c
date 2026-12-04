@@ -49,6 +49,7 @@
 #include <AudioToolbox/AudioConverter.h>
 #include <AudioUnit/AudioUnit.h>
 #include <os/lock.h>
+#include <dispatch/dispatch.h>
 
 #undef LoadResource
 #undef CompareString
@@ -91,6 +92,7 @@ struct coreaudio_stream
     AUDCLNT_SHAREMODE share;
     HANDLE event;
     HANDLE timer_thread;
+    dispatch_semaphore_t pull_sem; /* signalled by the render callback when resampling */
 
     BOOL playing, please_quit;
     REFERENCE_TIME period;
@@ -501,6 +503,8 @@ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
         ca_silence_buffer(data, stream, to_copy_frames, nframes - to_copy_frames);
 
     os_unfair_lock_unlock(&stream->lock);
+
+    if(stream->pull_sem) dispatch_semaphore_signal(stream->pull_sem);
 
     return noErr;
 }
@@ -1264,7 +1268,7 @@ static HRESULT get_device_sample_rate(AudioDeviceID dev_id, EDataFlow flow,
 static NTSTATUS unix_create_stream(void *args)
 {
     struct create_stream_params *params = args;
-    unsigned int min_period_frames, max_period_frames;
+    unsigned int min_period_frames, max_period_frames, dev_rate, dev_period_frames;
     struct coreaudio_stream *stream;
     AURenderCallbackStruct input;
     OSStatus sc;
@@ -1300,10 +1304,33 @@ static NTSTATUS unix_create_stream(void *args)
                                                               &max_period_frames)))
         goto end;
 
+    /* The device period frame range and size are in device frames, while
+     * period_frames is in stream frames. They differ when the stream rate is
+     * not the device rate (e.g. AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM after the
+     * default device changed); setting the device buffer to period_frames
+     * device frames then makes the HAL pull more than a period per cycle and
+     * the stream underruns. */
+    if (FAILED(get_device_sample_rate(stream->dev_id, stream->flow, &dev_rate)) || !dev_rate)
+        dev_rate = stream->fmt->nSamplesPerSec;
+    if (dev_rate != stream->fmt->nSamplesPerSec)
+    {
+        min_period_frames = muldiv(min_period_frames, stream->fmt->nSamplesPerSec, dev_rate);
+        max_period_frames = muldiv(max_period_frames, stream->fmt->nSamplesPerSec, dev_rate);
+    }
+
     stream->period_frames = max(min_period_frames, min(stream->period_frames, max_period_frames));
     stream->period = muldiv(stream->period_frames, 10000000, stream->fmt->nSamplesPerSec);
-    if (FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow, stream->period_frames)))
+    dev_period_frames = muldiv(stream->period_frames, dev_rate, stream->fmt->nSamplesPerSec);
+    TRACE("stream rate %u, device rate %u: period %u stream frames, %u device frames\n",
+          (unsigned int)stream->fmt->nSamplesPerSec, dev_rate, stream->period_frames, dev_period_frames);
+    if (FAILED(params->result = set_device_period_frame_size(stream->dev_id, stream->flow, dev_period_frames)))
         goto end;
+
+    /* When the HAL resamples, its pull cycle doesn't match a period of stream
+     * frames, so a fixed timer drifts against it and the client misses refills.
+     * Pace the event by the device's pulls instead, like Windows does. */
+    if (stream->flow == eRender && dev_rate != stream->fmt->nSamplesPerSec)
+        stream->pull_sem = dispatch_semaphore_create(0);
 
     stream->bufsize_frames = muldiv(params->duration, stream->fmt->nSamplesPerSec, 10000000);
     if(params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
@@ -1371,6 +1398,7 @@ end:
         if(stream->converter) AudioConverterDispose(stream->converter);
         if(stream->unit) AudioComponentInstanceDispose(stream->unit);
         if(stream->mixer_unit) AudioComponentInstanceDispose(stream->mixer_unit);
+        if(stream->pull_sem) dispatch_release(stream->pull_sem);
         free(stream->fmt);
         free(stream);
     } else {
@@ -1400,6 +1428,7 @@ static NTSTATUS unix_release_stream( void *args )
 
     if(stream->mixer_unit) AudioComponentInstanceDispose(stream->mixer_unit);
     if(stream->converter) AudioConverterDispose(stream->converter);
+    if(stream->pull_sem) dispatch_release(stream->pull_sem);
     free(stream->resamp_buffer);
     free(stream->wrap_buffer);
     free(stream->cap_buffer);
@@ -1730,6 +1759,28 @@ static void unix_timer_loop(void *args)
     struct coreaudio_stream *stream = args;
     LARGE_INTEGER delay, next, last;
     int adjust;
+
+    if(stream->pull_sem){
+        /* The HAL pulls a non-integral number of periods per cycle, so signal
+         * whenever a whole period fits in the buffer instead of once per
+         * period of host time. Clients that write one period per event then
+         * keep the buffer topped up regardless of the device's cycle. */
+        while(!stream->please_quit){
+            UINT32 held;
+
+            os_unfair_lock_lock(&stream->lock);
+            held = stream->held_frames;
+            os_unfair_lock_unlock(&stream->lock);
+
+            if(stream->bufsize_frames - held >= stream->period_frames)
+                NtSetEvent(stream->event, NULL);
+
+            /* wake on the next device pull, or poll at a quarter period */
+            dispatch_semaphore_wait(stream->pull_sem,
+                    dispatch_time(DISPATCH_TIME_NOW, stream->period * 25));
+        }
+        return;
+    }
 
     delay.QuadPart = -stream->period;
     NtQueryPerformanceCounter(&last, NULL);
