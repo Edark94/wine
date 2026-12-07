@@ -1,3 +1,21 @@
+## ABOUT THIS FORK
+
+This branch (`rosetta-wow64-far-return`) is Wine 11.21 plus five patches
+for running Windows Steam games on Apple Silicon Macs through Rosetta 2.
+`wow64cpu` switches from 32-bit to 64-bit code with a far return instead
+of a far jump, which fixes a 100% CPU hang at game start when the Steam
+overlay is active. `kernelbase` starts Steam's `steamwebhelper` with
+`--in-process-gpu`, which fixes the black Steam window (a Steam-specific
+hack; set `WINE_STEAMWEBHELPER_ARGS` to override or disable it).
+`mmdevapi` and `winecoreaudio` follow the macOS default output device, so
+audio moves to a Bluetooth headset connected mid-game, and no longer
+crackle when the device sample rate differs from the game's. Developed
+and tested on a 16-inch MacBook Pro (Mac16,7, Apple M4 Pro, 48 GB) with
+macOS 27.2, built for x86_64 (`--host=x86_64-apple-darwin
+CC="clang -arch x86_64"`), with The Binding of Isaac: Repentance and
+Mewgenics. Other Macs and games are untested.
+
+
 ## INTRODUCTION
 
 Wine is a program which allows running Microsoft Windows programs
